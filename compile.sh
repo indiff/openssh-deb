@@ -23,19 +23,19 @@ __initsystemhelpers_ver="$(dpkg-query -f '${Version}' -W init-system-helpers || 
 
 STATIC_OPENSSL=0
 
-echo "Getting version from version.env ..."
-source $__dir/version.env
+echo "Getting version from version.conf ..."
+source $__dir/version.conf
 
 RETRY_COUNT=0
 MAX_RETRIES=10
 while [[ -z ${OPENSSH_SIDPKG:-} ]]; do
-	RETRY_COUNT=$((RETRY_COUNT+1))
+	RETRY_COUNT=$((RETRY_COUNT + 1))
 	if [[ $RETRY_COUNT -gt $MAX_RETRIES ]]; then
-		echo "Error: Failed to get OPENSSH_SIDPKG from version.env after $MAX_RETRIES retries." >&2
+		echo "Error: Failed to get OPENSSH_SIDPKG from version.conf after $MAX_RETRIES retries." >&2
 		exit 1
 	fi
 	echo "Warning: OPENSSH_SIDPKG is not set. Retrying in 3 seconds... (Attempt ${RETRY_COUNT}/${MAX_RETRIES})"
-	source $__dir/version.env
+	source $__dir/version.conf
 	sleep 3
 done
 
@@ -46,13 +46,13 @@ fi
 BUILD_CODENAME=$(lsb_release -sc)
 
 SOURCES=(
-	openssh_${OPENSSH_SIDPKG}.debian.tar.xz \
-	openssh_${OPENSSH_SIDPKG}.dsc \
-	openssh_${OPENSSHVER}.orig.tar.xz \
+	"openssh_${OPENSSH_SIDPKG}.debian.tar.xz"
+	"openssh_${OPENSSH_SIDPKG}.dsc"
+	"openssh_${OPENSSHVER}.orig.tar.xz"
 )
 
 echo "-- Build OpenSSH : ${OPENSSH_SIDPKG}"
-if [[ $STATIC_OPENSSL -eq 1 ]]; then 
+if [[ $STATIC_OPENSSL -eq 1 ]]; then
 	echo "-- Linked OpenSSL: ${OPENSSLSRC/.tar.gz/}"
 	SOURCES+=("$OPENSSLSRC")
 else
@@ -60,18 +60,18 @@ else
 fi
 
 CHECKEXISTS() {
-  if [[ ! -f $__dir/downloads/$1 ]];then
-    echo "-- Error: $1 not found, run 'pullsrc.sh', or manually put it in the downloads dir."
-    exit 1
-  fi
+	if [[ ! -f $__dir/downloads/$1 ]]; then
+		echo "-- Error: $1 not found, run 'pullsrc.sh', or manually put it in the downloads dir."
+		exit 1
+	fi
 }
 
 for fn in "${SOURCES[@]}"; do
-  # compat: allow .orig.tar.gz for old versions (e.g. 10.4) if .xz not present
-  if [[ "$fn" == *.orig.tar.xz ]] && [[ ! -f "$__dir/downloads/$fn" ]] && compgen -G "$__dir/downloads/openssh_${OPENSSHVER}.orig.tar.*" > /dev/null; then
-    continue
-  fi
-  CHECKEXISTS "$fn"
+	# compat: allow .orig.tar.gz for old versions (e.g. 10.4) if .xz not present
+	if [[ "$fn" == *.orig.tar.xz ]] && [[ ! -f "$__dir/downloads/$fn" ]] && compgen -G "$__dir/downloads/openssh_${OPENSSHVER}.orig.tar.*" >/dev/null; then
+		continue
+	fi
+	CHECKEXISTS "$fn"
 done
 
 cd $__dir
@@ -80,15 +80,44 @@ mkdir -p build && pushd build
 
 #### Build OPENSSL
 if [[ $STATIC_OPENSSL -eq 1 ]]; then
+	# Re-verify: downloads/ may pre-exist this run (CHECKEXISTS even allows
+	# manually placed files), so never trust it without checking the pin.
+	if [[ -z ${OPENSSL_SHA256:-} ]]; then
+		echo "Error: OPENSSL_SHA256 is not set in version.conf; refusing to use an unverified $OPENSSLSRC." >&2
+		exit 1
+	fi
+	echo "-- Verifying checksum: $OPENSSLSRC"
+	echo "$OPENSSL_SHA256  $__dir/downloads/$OPENSSLSRC" | sha256sum -c -
 	mkdir -p openssl
 	tar xfz $__dir/downloads/$OPENSSLSRC --strip-components=1 -C openssl
 	pushd openssl
-	./config no-dgram no-tests shared zlib -fPIC
-	make -j$(nproc)
+	# Compile with the distro's hardening flags: dpkg-buildpackage applies
+	# them to OpenSSH itself, but this pre-build runs outside it. Configure
+	# reads CFLAGS/CPPFLAGS/LDFLAGS from the environment; empty values are
+	# fine (e.g. hardening=-all), while a missing dpkg-buildflags aborts
+	# here instead of silently building unhardened.
+	__ssl_cppflags="$(dpkg-buildflags --get CPPFLAGS)"
+	__ssl_cflags="$(dpkg-buildflags --get CFLAGS)"
+	__ssl_ldflags="$(dpkg-buildflags --get LDFLAGS)"
+	env CPPFLAGS="$__ssl_cppflags" CFLAGS="$__ssl_cflags" LDFLAGS="$__ssl_ldflags" \
+		./config no-dgram no-tests shared zlib -fPIC
+	make -j"$(nproc)"
 	OPENSSLDIR=$PWD
 	popd
 fi
 #################
+
+## Verify the .dsc's OpenPGP signature against keys/ (downloads/ may
+## pre-exist this run; dpkg-source only enforces the checksums inside it)
+if ! command -v gpgv >/dev/null 2>&1; then
+	echo "Error: gpgv is not installed; run ./install_deps.sh first." >&2
+	exit 1
+fi
+if ! gpgv --keyring "$__dir/keys/openssh.dsc.gpg" "$__dir/downloads/openssh_${OPENSSH_SIDPKG}.dsc"; then
+	echo "Error: OpenPGP signature verification failed for openssh_${OPENSSH_SIDPKG}.dsc." >&2
+	echo "       Signing key rotated? See keys/README.md." >&2
+	exit 1
+fi
 
 ## Extract dpkg source
 dpkg-source -x $__dir/downloads/openssh_${OPENSSH_SIDPKG}.dsc
@@ -152,7 +181,10 @@ fi
 ## named GIDs in sysusers.d (u sshd -:nogroup) need systemd >= 244; older
 ## systemd silently fails to parse and the sshd privsep user is never created
 ## (e.g. Ubuntu 18.04 ships systemd 237)
-__systemd_ver="$(apt-cache policy systemd 2>/dev/null | awk '/Candidate:/{print $2; exit}')"
+# awk must consume the whole stream: an early `exit` closes the pipe and can
+# SIGPIPE apt-cache (exit 141), which pipefail+errexit turn into a build
+# abort — the same race install_deps.sh documents in _apt_candidate_version.
+__systemd_ver="$(apt-cache policy systemd 2>/dev/null | awk '/Candidate:/{v=$2} END{print v}')"
 [[ -z $__systemd_ver || $__systemd_ver == "(none)" ]] && __systemd_ver=0
 if dpkg --compare-versions "$__systemd_ver" lt '244~'; then
 	sed -i -E 's/^(u [^ ]+) -:[^ ]+ /\1 - /' debian/*.sysusers
@@ -194,5 +226,5 @@ popd
 # Move all files into output dir
 cd $__dir
 mkdir -p output
-mv -f build/*.deb output/ 2> /dev/null || echo "No deb packages created!"
+mv -f build/*.deb output/ 2>/dev/null || echo "No deb packages created!"
 #mv -f build/*.udeb output/ 2> /dev/null || echo "No udeb packages created!"
