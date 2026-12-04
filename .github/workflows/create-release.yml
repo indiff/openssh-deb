@@ -121,7 +121,7 @@ jobs:
           sudo apt-get install \
             zip \
             unzip
-          source version.env
+          source version.conf
           sudo timedatectl set-timezone Asia/Shanghai
           export build_timestamp="$(date +'%Y%m%d_%H%M')"
           echo -e "> Automated release OpenSSH_${OPENSSHVER} with OpenSSL_${OPENSSLVER}.\n" > ${{ github.workspace }}/RELEASE.md
